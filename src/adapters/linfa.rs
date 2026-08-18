@@ -1,9 +1,10 @@
 //! Adapters for `linfa` fitted models.
 
-use ndarray::{Array1, Axis};
+use ndarray::{Array1, Array2, ArrayView2, Axis};
 
 use crate::canonical::{
-    flatten_tree, LinearModelWeights, LogisticModelWeights, RecursiveNode, TreeStructure,
+    flatten_tree, AffineModel, CentroidModel, GaussianMixture, LinearModelWeights,
+    LogisticModelWeights, RecursiveNode, TreeStructure,
 };
 use crate::{Error, Result};
 
@@ -108,4 +109,157 @@ where
     }
 
     flatten_tree(&convert(model.root_node(), classes)?)
+}
+
+/// Extracts canonical weights from a fitted Linfa Elastic Net, Lasso, or
+/// ridge model.
+#[must_use]
+pub fn elastic_net_weights(model: &linfa_elasticnet::ElasticNet<f64>) -> LinearModelWeights {
+    LinearModelWeights::new(model.hyperplane().clone(), model.intercept())
+}
+
+/// Extracts a multi-output affine transform from fitted multi-task Elastic
+/// Net, multi-task Lasso, or multi-task ridge.
+///
+/// # Errors
+///
+/// Returns an error if the fitted arrays are inconsistent.
+pub fn multi_task_elastic_net(
+    model: &linfa_elasticnet::MultiTaskElasticNet<f64>,
+) -> Result<AffineModel> {
+    AffineModel::new(model.hyperplane().clone(), model.intercept().clone())
+}
+
+/// Converts fitted Linfa PCA into an affine projection.
+///
+/// # Errors
+///
+/// Returns an error if the fitted arrays are inconsistent.
+pub fn pca(model: &linfa_reduction::Pca<f64>) -> Result<AffineModel> {
+    let matrix = model.components().t().to_owned();
+    let bias = -model.mean().dot(&matrix);
+    AffineModel::new(matrix, bias)
+}
+
+/// Converts fitted Linfa L2 k-means centroids.
+///
+/// # Errors
+///
+/// Returns an error for invalid fitted centroids.
+pub fn kmeans(
+    model: &linfa_clustering::KMeans<f64, linfa_nn::distance::L2Dist>,
+) -> Result<CentroidModel> {
+    CentroidModel::new(model.centroids().clone())
+}
+
+/// Converts a fitted full-covariance Linfa Gaussian mixture.
+///
+/// # Errors
+///
+/// Returns an error if a precision matrix is singular or fitted shapes are
+/// inconsistent.
+pub fn gaussian_mixture(
+    model: &linfa_clustering::GaussianMixtureModel<f64>,
+) -> Result<GaussianMixture> {
+    let features = model.means().ncols();
+    let offsets = Array1::from_iter(
+        model
+            .precisions()
+            .outer_iter()
+            .zip(model.weights())
+            .map(|(precision, &weight)| {
+                let determinant = determinant(precision)?;
+                if determinant <= 0.0 || weight <= 0.0 {
+                    return Err(Error::InvalidModel(
+                        "Gaussian mixture precision/weight is not positive".into(),
+                    ));
+                }
+                Ok(weight.ln() + 0.5 * determinant.ln()
+                    - 0.5 * features as f64 * std::f64::consts::TAU.ln())
+            })
+            .collect::<Result<Vec<_>>>()?,
+    );
+    GaussianMixture::new(model.means().clone(), model.precisions().clone(), offsets)
+}
+
+/// Extracts binary logistic probabilities from fitted Linfa FTRL state.
+///
+/// FTRL prediction is a sigmoid over the learned proximal weights with no
+/// intercept, so it reuses the canonical binary-logistic exporter.
+pub fn ftrl(model: &linfa_ftrl::Ftrl<f64>) -> Result<LogisticModelWeights> {
+    LogisticModelWeights::new(
+        model.get_weights().insert_axis(Axis(0)),
+        Array1::zeros(1),
+        2,
+    )
+}
+
+/// Extracts the decision function of a fitted *linear-kernel* Linfa SVM.
+///
+/// The feature count is explicit because Linfa does not expose the separating
+/// hyperplane. This function probes the public decision function on basis
+/// vectors. Passing a nonlinear-kernel model would not produce an equivalent
+/// affine function and is rejected when an interaction check fails.
+pub fn linear_svm_score<T>(
+    model: &linfa_svm::Svm<f64, T>,
+    n_features: usize,
+) -> Result<LinearModelWeights> {
+    if n_features == 0 {
+        return Err(Error::InvalidModel(
+            "linear SVM needs input features".into(),
+        ));
+    }
+    let zero = Array1::zeros(n_features);
+    let origin = model.weighted_sum(&zero);
+    let coefficients = Array1::from_iter((0..n_features).map(|feature| {
+        let mut basis = Array1::zeros(n_features);
+        basis[feature] = 1.0;
+        model.weighted_sum(&basis) - origin
+    }));
+    // A linear function must be additive. This catches standard polynomial
+    // and RBF kernels without requiring access to Linfa's private kernel enum.
+    let ones = Array1::ones(n_features);
+    let expected = origin + coefficients.sum();
+    if (model.weighted_sum(&ones) - expected).abs() > 1e-8 * (1.0 + expected.abs()) {
+        return Err(Error::InvalidModel(
+            "Linfa SVM does not use a linear kernel".into(),
+        ));
+    }
+    Ok(LinearModelWeights::new(coefficients, origin - model.rho))
+}
+
+fn determinant(matrix: ArrayView2<'_, f64>) -> Result<f64> {
+    if matrix.nrows() != matrix.ncols() {
+        return Err(Error::InvalidModel("precision matrix is not square".into()));
+    }
+    let mut owned: Array2<f64> = matrix.to_owned();
+    let size = owned.nrows();
+    let mut result = 1.0;
+    for column in 0..size {
+        let pivot = (column..size)
+            .max_by(|&left, &right| {
+                owned[(left, column)]
+                    .abs()
+                    .total_cmp(&owned[(right, column)].abs())
+            })
+            .unwrap();
+        if owned[(pivot, column)] == 0.0 {
+            return Ok(0.0);
+        }
+        if pivot != column {
+            for index in 0..size {
+                owned.swap((pivot, index), (column, index));
+            }
+            result = -result;
+        }
+        let diagonal = owned[(column, column)];
+        result *= diagonal;
+        for row in column + 1..size {
+            let factor = owned[(row, column)] / diagonal;
+            for index in column + 1..size {
+                owned[(row, index)] -= factor * owned[(column, index)];
+            }
+        }
+    }
+    Ok(result)
 }

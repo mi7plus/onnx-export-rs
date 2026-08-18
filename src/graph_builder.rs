@@ -39,6 +39,25 @@ pub fn make_tensor(name: impl Into<String>, data: &ArrayD<f32>) -> TensorProto {
     }
 }
 
+/// Creates an `i64` initializer tensor with the supplied shape.
+///
+/// # Panics
+///
+/// Panics when `shape` does not contain exactly `data.len()` elements.
+#[must_use]
+pub fn make_i64_tensor(name: impl Into<String>, shape: &[usize], data: Vec<i64>) -> TensorProto {
+    assert_eq!(shape.iter().product::<usize>(), data.len());
+    TensorProto {
+        dims: shape.iter().map(|&dimension| dimension as i64).collect(),
+        data_type: INT64,
+        float_data: Vec::new(),
+        int32_data: Vec::new(),
+        int64_data: data,
+        name: name.into(),
+        raw_data: Vec::new(),
+    }
+}
+
 /// Creates tensor value information. Use a symbolic first dimension for a
 /// model that accepts dynamic batch sizes.
 #[must_use]

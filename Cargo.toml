@@ -15,7 +15,29 @@ validate = ["dep:tract-onnx"]
 onnxruntime = ["dep:ort"]
 smartcore = ["dep:smartcore"]
 smartcore-compat = ["smartcore", "smartcore/serde", "dep:serde", "dep:serde_json"]
-linfa = ["dep:linfa", "dep:linfa-linear", "dep:linfa-logistic", "dep:linfa-trees"]
+linfa = [
+    "dep:linfa",
+    "dep:linfa-bayes",
+    "dep:linfa-clustering",
+    "dep:linfa-elasticnet",
+    "dep:linfa-ftrl",
+    "dep:linfa-linear",
+    "dep:linfa-logistic",
+    "dep:linfa-nn",
+    "dep:linfa-pls",
+    "dep:linfa-reduction",
+    "dep:linfa-svm",
+    "dep:linfa-trees",
+]
+linfa-compat = [
+    "linfa",
+    "dep:serde",
+    "dep:serde_json",
+    "linfa-bayes/serde",
+    "linfa-linear/serde",
+    "linfa-pls/serde",
+    "linfa-svm/serde",
+]
 
 [dependencies]
 ndarray = "0.16"
@@ -28,7 +50,15 @@ serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 linfa-linear = { version = "0.8.1", optional = true, default-features = false }
 linfa = { version = "0.8.1", optional = true, default-features = false }
+linfa-bayes = { version = "0.8.1", optional = true, default-features = false }
+linfa-clustering = { version = "0.8.1", optional = true, default-features = false }
+linfa-elasticnet = { version = "0.8.1", optional = true, default-features = false }
+linfa-ftrl = { version = "0.8.1", optional = true, default-features = false }
 linfa-logistic = { version = "0.8.1", optional = true, default-features = false }
+linfa-nn = { version = "0.8.1", optional = true, default-features = false }
+linfa-pls = { version = "0.8.1", optional = true, default-features = false }
+linfa-reduction = { version = "0.8.1", optional = true, default-features = false }
+linfa-svm = { version = "0.8.1", optional = true, default-features = false }
 linfa-trees = { version = "0.8.1", optional = true, default-features = false }
 
 [dev-dependencies]

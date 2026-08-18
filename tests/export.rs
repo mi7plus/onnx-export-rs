@@ -2,13 +2,13 @@
 
 use ndarray::{array, ArrayD};
 use onnx_export_rs::canonical::{
-    flatten_tree, AggregationMode, ForestStructure, GradientBoostedEnsemble, LinearModelWeights,
-    LogisticModelWeights, PostTransform, RecursiveNode, SvmClassifier, SvmKernel, SvmRegressor,
-    TreeTask,
+    flatten_tree, AggregationMode, ForestStructure, GeneralizedLinearModel, GradientBoostedEnsemble,
+    LinearModelWeights, LinkFunction, LogisticModelWeights, PostTransform, RecursiveNode,
+    SvmClassifier, SvmKernel, SvmRegressor, TreeTask,
 };
 use onnx_export_rs::exporters::{
-    export_gradient_boosting, export_linear, export_logistic, export_svm_classifier,
-    export_svm_regressor, export_tree_ensemble,
+    export_generalized_linear, export_gradient_boosting, export_linear, export_logistic,
+    export_svm_classifier, export_svm_regressor, export_tree_ensemble,
 };
 use onnx_export_rs::graph_builder::{assemble_model, make_node, make_value_info, Dimension};
 use onnx_export_rs::proto::tensor_shape_proto::dimension::Value;
@@ -45,6 +45,56 @@ fn exports_linear_gemm_with_expected_shapes() {
     assert_eq!(graph.node[0].op_type, "Gemm");
     assert_eq!(graph.initializer[0].dims, [3, 1]);
     assert_eq!(graph.initializer[0].float_data, [2.0, -1.0, 0.5]);
+}
+
+#[test]
+fn exports_generalized_linear_link_activations() {
+    let identity =
+        export_generalized_linear(&GeneralizedLinearModel::new(array![1.0], 0.0, LinkFunction::Identity));
+    let identity_nodes = identity.graph.unwrap().node;
+    assert_eq!(identity_nodes.len(), 1);
+    assert_eq!(identity_nodes[0].op_type, "Gemm");
+    assert_eq!(identity_nodes[0].output, ["Y"]);
+
+    let log = export_generalized_linear(&GeneralizedLinearModel::new(
+        array![0.3, -0.1],
+        0.5,
+        LinkFunction::Log,
+    ));
+    let log_nodes = log.graph.unwrap().node;
+    assert_eq!(log_nodes[0].op_type, "Gemm");
+    assert_eq!(log_nodes[0].output, ["scores"]);
+    assert_eq!(log_nodes[1].op_type, "Exp");
+    assert_eq!(log_nodes[1].output, ["Y"]);
+
+    let logit = export_generalized_linear(&GeneralizedLinearModel::new(
+        array![1.0],
+        0.0,
+        LinkFunction::Logit,
+    ));
+    assert_eq!(logit.graph.unwrap().node[1].op_type, "Sigmoid");
+}
+
+#[cfg(feature = "validate")]
+#[test]
+fn tract_runs_exported_log_link_glm() {
+    use ndarray::{array, Array1, Array2};
+
+    let model = GeneralizedLinearModel::new(array![0.4, -0.2], 0.1, LinkFunction::Log);
+    let bytes = to_bytes(&export_generalized_linear(&model)).unwrap();
+    let inputs: Array2<f64> = array![[1.0, 2.0], [0.5, -1.0], [-2.0, 3.0]];
+    let coefficients = model.coefficients.clone();
+    let intercept = model.intercept;
+    let report = onnx_export_rs::validate::validate_export(&bytes, &inputs, |batch| {
+        Array1::from_iter(
+            batch
+                .rows()
+                .into_iter()
+                .map(|row| (row.dot(&coefficients) + intercept).exp()),
+        )
+    }, 1e-5)
+    .unwrap();
+    assert!(report.passed, "log-link GLM mismatch: {report:?}");
 }
 
 #[test]
@@ -549,6 +599,44 @@ fn adapts_smartcore_regularized_regressions() {
     }
 }
 
+#[cfg(all(feature = "smartcore", feature = "validate"))]
+#[test]
+fn adapts_and_runs_smartcore_pca_and_svd() {
+    use onnx_export_rs::adapters::smartcore::{pca_transform, svd_transform};
+    use onnx_export_rs::exporters::export_affine;
+    use smartcore::decomposition::pca::{PCAParameters, PCA};
+    use smartcore::decomposition::svd::{SVDParameters, SVD};
+    use smartcore::linalg::basic::arrays::Array;
+    use smartcore::linalg::basic::matrix::DenseMatrix;
+
+    let source = DenseMatrix::from_2d_array(&[
+        &[1.0, 2.0, 0.0],
+        &[2.0, 1.0, 1.0],
+        &[3.0, 4.0, 2.0],
+        &[4.0, 3.0, 4.0],
+    ])
+    .unwrap();
+    let inputs = array![[1.5, 2.5, 0.5], [3.5, 3.5, 3.0]];
+    let probe = DenseMatrix::from_2d_array(&[&[1.5, 2.5, 0.5], &[3.5, 3.5, 3.0]]).unwrap();
+
+    let pca = PCA::fit(&source, PCAParameters::default().with_n_components(2)).unwrap();
+    let svd = SVD::fit(&source, SVDParameters::default().with_n_components(2)).unwrap();
+    for (canonical, expected) in [
+        (pca_transform(&pca).unwrap(), pca.transform(&probe).unwrap()),
+        (svd_transform(&svd).unwrap(), svd.transform(&probe).unwrap()),
+    ] {
+        let expected = ndarray::Array1::from_iter(expected.iterator(0).copied());
+        let report = onnx_export_rs::validate::validate_export(
+            &to_bytes(&export_affine(&canonical)).unwrap(),
+            &inputs,
+            move |_| expected.clone(),
+            1e-5,
+        )
+        .unwrap();
+        assert!(report.passed, "{report:?}");
+    }
+}
+
 #[cfg(feature = "linfa")]
 #[test]
 fn adapts_linfa_linear_regression() {
@@ -720,4 +808,126 @@ fn adapts_linfa_classification_tree() {
             };
         }
     }
+}
+
+#[cfg(feature = "linfa")]
+#[test]
+fn adapts_extended_linfa_models() {
+    use linfa::traits::{Fit, FitWith};
+    use onnx_export_rs::adapters::linfa::{
+        elastic_net_weights, ftrl, gaussian_mixture, kmeans, linear_svm_score, pca,
+    };
+
+    let records = array![
+        [-3.0, 0.0, 1.0],
+        [-2.0, 1.0, 0.0],
+        [2.0, 0.0, 1.0],
+        [3.0, 1.0, 0.0]
+    ];
+    let unsupervised = linfa::DatasetBase::from(records.clone());
+    let clusters = linfa_clustering::KMeans::params(2)
+        .fit(&unsupervised)
+        .unwrap();
+    assert_eq!(kmeans(&clusters).unwrap().centroids.dim(), (2, 3));
+
+    let mixture = linfa_clustering::GaussianMixtureModel::params(2)
+        .fit(&unsupervised)
+        .unwrap();
+    assert_eq!(gaussian_mixture(&mixture).unwrap().means.dim(), (2, 3));
+
+    let reduction = linfa_reduction::Pca::params(2).fit(&unsupervised).unwrap();
+    let projection = pca(&reduction).unwrap();
+    assert_eq!(projection.matrix.dim(), (3, 2));
+
+    let regression = linfa::Dataset::new(records, array![-2.0, -1.0, 1.0, 2.0]);
+    let elastic = linfa_elasticnet::ElasticNet::params()
+        .penalty(0.1)
+        .fit(&regression)
+        .unwrap();
+    assert_eq!(elastic_net_weights(&elastic).n_features(), 3);
+
+    let binary = linfa::Dataset::new(
+        array![[-2.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [2.0, 0.0]],
+        array![false, false, true, true],
+    );
+    let online = linfa_ftrl::Ftrl::params().fit_with(None, &binary).unwrap();
+    assert_eq!(ftrl(&online).unwrap().coefficients.dim(), (1, 2));
+
+    let svm = linfa_svm::Svm::<_, bool>::params()
+        .linear_kernel()
+        .fit(&binary)
+        .unwrap();
+    assert_eq!(linear_svm_score(&svm, 2).unwrap().n_features(), 2);
+}
+
+#[cfg(feature = "linfa-compat")]
+#[test]
+fn adapts_private_linfa_bayes_and_pls_state() {
+    use linfa::traits::Fit;
+    use onnx_export_rs::adapters::linfa_compat;
+
+    let classification = linfa::Dataset::new(
+        array![[-2.0, 0.0], [-1.0, 0.5], [1.0, 0.0], [2.0, 0.5]],
+        array![10, 10, 20, 20],
+    );
+    let gaussian = linfa_bayes::GaussianNb::params()
+        .fit(&classification)
+        .unwrap();
+    assert_eq!(
+        linfa_compat::gaussian_naive_bayes(&gaussian)
+            .unwrap()
+            .means
+            .dim(),
+        (2, 2)
+    );
+
+    let counts = linfa::Dataset::new(
+        array![[2.0, 1.0], [3.0, 1.0], [0.0, 2.0], [0.0, 3.0]],
+        array![10, 10, 20, 20],
+    );
+    let multinomial = linfa_bayes::MultinomialNb::params().fit(&counts).unwrap();
+    assert_eq!(
+        linfa_compat::multinomial_naive_bayes(&multinomial)
+            .unwrap()
+            .coefficients
+            .dim(),
+        (2, 2)
+    );
+
+    let regression = linfa::Dataset::new(
+        array![[1.0, 2.0], [2.0, 1.0], [3.0, 4.0], [4.0, 3.0]],
+        array![[1.0, 0.0], [2.0, 1.0], [3.0, 2.0], [4.0, 3.0]],
+    );
+    let pls = linfa_pls::PlsRegression::params(1)
+        .fit(&regression)
+        .unwrap();
+    assert_eq!(linfa_compat::pls(&pls).unwrap().matrix.dim(), (2, 2));
+}
+
+#[cfg(feature = "linfa-compat")]
+#[test]
+fn adapts_private_linfa_tweedie_glm_state() {
+    use linfa::traits::Fit;
+    use onnx_export_rs::adapters::linfa_compat;
+
+    let counts = linfa::Dataset::new(
+        array![[0.0, 1.0], [1.0, 0.0], [2.0, 1.0], [3.0, 2.0]],
+        array![1.0, 2.0, 5.0, 12.0],
+    );
+    let fitted = linfa_linear::TweedieRegressor::params()
+        .power(1.0)
+        .link(linfa_linear::Link::Log)
+        .alpha(0.0)
+        .fit(&counts)
+        .unwrap();
+
+    let model = linfa_compat::tweedie_regressor(&fitted).unwrap();
+    assert_eq!(model.link, LinkFunction::Log);
+    // The serde round-trip must recover the fitted parameters exactly.
+    assert_eq!(model.coefficients.as_slice().unwrap(), fitted.coef.as_slice().unwrap());
+    assert_eq!(model.intercept, fitted.intercept);
+
+    let nodes = export_generalized_linear(&model).graph.unwrap().node;
+    assert_eq!(nodes[0].op_type, "Gemm");
+    assert_eq!(nodes[1].op_type, "Exp");
 }

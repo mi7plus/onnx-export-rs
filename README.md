@@ -15,6 +15,9 @@ runtime-specific native dependencies.
 > opt-in `smartcore-compat` feature provides adapters pinned to SmartCore 0.5.5
 > by reading its serialized representation. Layout changes are rejected as
 > errors, and SVM adapters require the fitting kernel to be supplied explicitly.
+> The same compatibility layer now covers Euclidean k-nearest neighbors,
+> k-means, Gaussian Naive Bayes, and Extra Trees. Public SmartCore adapters
+> cover PCA and truncated SVD transforms.
 
 ## Format compatibility
 
@@ -38,6 +41,13 @@ symbolic `batch` first dimension.
 | SVM regression / one-class SVM | `SVMRegressor` | ML 1 | score |
 | SVM classification | `SVMClassifier` | ML 1 | integer label and class scores |
 | Gradient-boosted trees | `TreeEnsembleRegressor` | ML 3 | target, probability, or class index |
+| PCA / truncated SVD / affine transforms | `Gemm` | 13 | transformed features |
+| k-means / nearest centroid | arithmetic reductions, `ArgMin` | 13 | zero-based cluster index |
+| k-nearest neighbors | arithmetic, `TopK`, `Gather`, voting | 13 | target or integer label |
+| Gaussian Naive Bayes | arithmetic reductions, `ArgMax`, `Gather` | 13 | integer label |
+| Multinomial / Bernoulli Naive Bayes | `Gemm`, `ArgMax`, `Gather` | 13 | integer label |
+| Categorical Naive Bayes | `Gather`, score accumulation, `ArgMax` | 13 | integer label |
+| DBSCAN radius prediction | distance reduction, vote matrix, `ArgMax` | 13 | cluster label / noise |
 
 Linear and logistic graphs are round-trip tested with Tract 0.23.4. Tract can
 parse ONNX-ML tree ensembles but currently reports its typed translator as
@@ -67,15 +77,21 @@ Smartcore logistic adapters also expose the ordered class labels associated
 with the exported probability columns. Enable `smartcore-compat` for
 `decision_tree_regressor`, `decision_tree_classifier`,
 `random_forest_regressor`, `random_forest_classifier`, `xgboost_regressor`,
-`svm_regressor`, and binary `svm_classifier` in
+`svm_regressor`, binary `svm_classifier`, `extra_trees_regressor`,
+`kmeans`, Euclidean `knn_regressor`/`knn_classifier`, and
+all four Naive Bayes variants, `dbscan`, and `standard_scaler` in
 `adapters::smartcore_compat`. The classifier tree/forest adapters return class
 labels alongside their canonical forest because tree classification exports
 produce zero-based class indices.
 
 ## Scope
 
-- Clustering and Naive Bayes are unsupported because there is no comparable,
-  broadly implemented standard ONNX operator.
+- K-means and Gaussian Naive Bayes use portable core-ONNX subgraphs because
+  ONNX-ML has no dedicated operators for them. Agglomerative clustering has no
+  out-of-sample prediction in SmartCore and therefore has no inference graph.
+- Agglomerative clustering, Linfa's batch DBSCAN/OPTICS outputs, and other
+  training-only algorithms do not expose a fitted out-of-sample inference
+  model and therefore cannot produce a reusable ONNX inference graph.
 - Gradient boosting is supported through the canonical tree representation;
   [`perpetual`](https://crates.io/crates/perpetual) remains preferable when its
   native exporter already covers the fitted model.

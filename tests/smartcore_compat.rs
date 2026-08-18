@@ -4,6 +4,11 @@
 
 use onnx_export_rs::adapters::smartcore_compat as compat;
 use onnx_export_rs::canonical::SvmKernel;
+use smartcore::cluster::dbscan::{DBSCANParameters, DBSCAN};
+use smartcore::cluster::kmeans::{KMeans, KMeansParameters};
+use smartcore::ensemble::extra_trees_regressor::{
+    ExtraTreesRegressor, ExtraTreesRegressorParameters,
+};
 use smartcore::ensemble::random_forest_classifier::{
     RandomForestClassifier, RandomForestClassifierParameters,
 };
@@ -11,6 +16,13 @@ use smartcore::ensemble::random_forest_regressor::{
     RandomForestRegressor, RandomForestRegressorParameters,
 };
 use smartcore::linalg::basic::matrix::DenseMatrix;
+use smartcore::naive_bayes::bernoulli::{BernoulliNB, BernoulliNBParameters};
+use smartcore::naive_bayes::categorical::CategoricalNB;
+use smartcore::naive_bayes::gaussian::GaussianNB;
+use smartcore::naive_bayes::multinomial::MultinomialNB;
+use smartcore::neighbors::knn_classifier::KNNClassifier;
+use smartcore::neighbors::knn_regressor::KNNRegressor;
+use smartcore::preprocessing::numerical::{StandardScaler, StandardScalerParameters};
 use smartcore::svm::svc::{SVCParameters, SVC};
 use smartcore::svm::svr::{SVRParameters, SVR};
 use smartcore::svm::Kernels;
@@ -108,6 +120,17 @@ fn adapts_smartcore_private_tree_and_forest_layouts() {
     let (canonical, labels) = compat::random_forest_classifier(&forest).unwrap();
     assert_eq!(canonical.trees.len(), 3);
     assert_eq!(labels, [10, 20]);
+
+    let forest = ExtraTreesRegressor::fit(
+        &x,
+        &y,
+        ExtraTreesRegressorParameters::default().with_n_trees(3),
+    )
+    .unwrap();
+    assert_eq!(
+        compat::extra_trees_regressor(&forest).unwrap().trees.len(),
+        3
+    );
 }
 
 #[test]
@@ -143,6 +166,171 @@ fn adapts_smartcore_private_svm_layouts() {
         canonical.vectors_per_class.iter().sum::<usize>(),
         canonical.support_vectors.nrows()
     );
+}
+
+#[test]
+fn adapts_smartcore_private_kmeans_layout() {
+    let (x, _, _) = training_data();
+    let model: KMeans<f64, u32, DenseMatrix<f64>, Vec<u32>> =
+        KMeans::fit(&x, KMeansParameters::default().with_k(2)).unwrap();
+    let canonical = compat::kmeans(&model).unwrap();
+    assert_eq!(canonical.centroids.dim(), (2, 2));
+}
+
+#[test]
+fn adapts_smartcore_private_gaussian_nb_layout() {
+    let (x, _, classes) = training_data();
+    let labels = classes
+        .into_iter()
+        .map(|label| label as u32)
+        .collect::<Vec<_>>();
+    let model = GaussianNB::fit(&x, &labels, Default::default()).unwrap();
+    let canonical = compat::gaussian_naive_bayes(&model).unwrap();
+    assert_eq!(canonical.means.dim(), (2, 2));
+    assert_eq!(canonical.class_labels, [10, 20]);
+}
+
+#[test]
+fn adapts_smartcore_private_discrete_nb_layouts() {
+    let x =
+        DenseMatrix::from_2d_array(&[&[2_u32, 1, 0], &[3, 1, 0], &[0, 1, 2], &[0, 1, 3]]).unwrap();
+    let labels = vec![10_u32, 10, 20, 20];
+    let multinomial = MultinomialNB::fit(&x, &labels, Default::default()).unwrap();
+    let canonical = compat::multinomial_naive_bayes(&multinomial).unwrap();
+    assert_eq!(canonical.coefficients.dim(), (3, 2));
+
+    let bernoulli = BernoulliNB::fit(
+        &x,
+        &labels,
+        BernoulliNBParameters::default().with_binarize(0),
+    )
+    .unwrap();
+    let canonical = compat::bernoulli_naive_bayes(&bernoulli).unwrap();
+    assert_eq!(canonical.binarize, Some(0.0));
+
+    let categorical = CategoricalNB::fit(&x, &labels, Default::default()).unwrap();
+    let canonical = compat::categorical_naive_bayes(&categorical).unwrap();
+    assert_eq!(canonical.feature_log_probabilities.len(), 3);
+}
+
+#[cfg(feature = "onnxruntime")]
+#[test]
+fn adapted_discrete_nb_matches_smartcore_in_onnx_runtime() -> Result<(), Box<dyn std::error::Error>>
+{
+    use onnx_export_rs::exporters::export_linear_score_classifier;
+
+    let x = DenseMatrix::from_2d_array(&[&[2_u32, 1, 0], &[3, 1, 0], &[0, 1, 2], &[0, 1, 3]])?;
+    let labels = vec![10_u32, 10, 20, 20];
+    let input = vec![2.0, 1.0, 0.0, 0.0, 1.0, 3.0];
+    let probe = DenseMatrix::from_2d_array(&[&[2_u32, 1, 0], &[0, 1, 3]])?;
+
+    let multinomial = MultinomialNB::fit(&x, &labels, Default::default())?;
+    let model = export_linear_score_classifier(&compat::multinomial_naive_bayes(&multinomial)?);
+    let actual = run_i64(&model, &input, 2, 3)?;
+    assert_eq!(
+        actual,
+        multinomial
+            .predict(&probe)?
+            .into_iter()
+            .map(i64::from)
+            .collect::<Vec<_>>()
+    );
+
+    let bernoulli = BernoulliNB::fit(
+        &x,
+        &labels,
+        BernoulliNBParameters::default().with_binarize(0),
+    )?;
+    let model = export_linear_score_classifier(&compat::bernoulli_naive_bayes(&bernoulli)?);
+    let actual = run_i64(&model, &input, 2, 3)?;
+    assert_eq!(
+        actual,
+        bernoulli
+            .predict(&probe)?
+            .into_iter()
+            .map(i64::from)
+            .collect::<Vec<_>>()
+    );
+
+    let categorical = CategoricalNB::fit(&x, &labels, Default::default())?;
+    let model = onnx_export_rs::exporters::export_categorical_naive_bayes(
+        &compat::categorical_naive_bayes(&categorical)?,
+    );
+    let actual = run_i64(&model, &input, 2, 3)?;
+    assert_eq!(
+        actual,
+        categorical
+            .predict(&probe)?
+            .into_iter()
+            .map(i64::from)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn adapts_smartcore_private_knn_layouts() {
+    let (x, y, classes) = training_data();
+    let regressor = KNNRegressor::fit(&x, &y, Default::default()).unwrap();
+    let canonical = compat::knn_regressor(&regressor).unwrap();
+    assert_eq!(canonical.samples.dim(), (6, 2));
+    assert_eq!(canonical.k, 3);
+
+    let classifier = KNNClassifier::fit(&x, &classes, Default::default()).unwrap();
+    let canonical = compat::knn_classifier(&classifier).unwrap();
+    assert_eq!(canonical.class_labels, [10, 20]);
+    assert_eq!(canonical.target_indices.len(), 6);
+}
+
+#[test]
+fn adapts_smartcore_standard_scaler() {
+    use smartcore::api::UnsupervisedEstimator;
+
+    let (x, _, _) = training_data();
+    let scaler = StandardScaler::<f64>::fit(&x, StandardScalerParameters::default()).unwrap();
+    let canonical = compat::standard_scaler(&scaler).unwrap();
+    assert_eq!(canonical.matrix.dim(), (2, 2));
+    assert_eq!(canonical.bias.len(), 2);
+}
+
+#[test]
+fn adapts_smartcore_dbscan() {
+    let (x, _, _) = training_data();
+    let model: DBSCAN<f64, u32, DenseMatrix<f64>, Vec<u32>, _> = DBSCAN::fit(
+        &x,
+        DBSCANParameters::default()
+            .with_eps(1.6)
+            .with_min_samples(2),
+    )
+    .unwrap();
+    let canonical = compat::dbscan(&model).unwrap();
+    assert_eq!(canonical.samples.dim(), (6, 2));
+    assert!(canonical.n_clusters > 0);
+}
+
+#[cfg(feature = "onnxruntime")]
+#[test]
+fn adapted_dbscan_matches_smartcore_in_onnx_runtime() -> Result<(), Box<dyn std::error::Error>> {
+    let (x, _, _) = training_data();
+    let model: DBSCAN<f64, u32, DenseMatrix<f64>, Vec<u32>, _> = DBSCAN::fit(
+        &x,
+        DBSCANParameters::default()
+            .with_eps(1.6)
+            .with_min_samples(2),
+    )?;
+    let exported = onnx_export_rs::exporters::export_dbscan(&compat::dbscan(&model)?);
+    let input = vec![-2.0, 0.0, 2.0, 1.0, 20.0, 20.0];
+    let probe = DenseMatrix::from_2d_array(&[&[-2.0, 0.0], &[2.0, 1.0], &[20.0, 20.0]])?;
+    let actual = run_i64(&exported, &input, 3, 2)?;
+    assert_eq!(
+        actual,
+        model
+            .predict(&probe)?
+            .into_iter()
+            .map(i64::from)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
 }
 
 #[cfg(feature = "onnxruntime")]

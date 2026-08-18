@@ -1,6 +1,8 @@
 //! Adapters for `smartcore` fitted models using its standard dense matrix.
 
 use ndarray::{Array1, Array2};
+use smartcore::decomposition::pca::PCA;
+use smartcore::decomposition::svd::SVD;
 use smartcore::linalg::basic::arrays::Array;
 use smartcore::linalg::basic::matrix::DenseMatrix;
 use smartcore::linear::elastic_net::ElasticNet;
@@ -9,7 +11,7 @@ use smartcore::linear::linear_regression::LinearRegression;
 use smartcore::linear::logistic_regression::LogisticRegression;
 use smartcore::linear::ridge_regression::RidgeRegression;
 
-use crate::canonical::{LinearModelWeights, LogisticModelWeights};
+use crate::canonical::{AffineModel, LinearModelWeights, LogisticModelWeights};
 use crate::Result;
 
 /// Standard `smartcore` fitted linear-regression type supported by this adapter.
@@ -22,6 +24,15 @@ pub type DenseRidgeRegression = RidgeRegression<f64, f64, DenseMatrix<f64>, Vec<
 pub type DenseLasso = Lasso<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 /// Standard `smartcore` fitted Elastic Net type supported by this adapter.
 pub type DenseElasticNet = ElasticNet<f64, f64, DenseMatrix<f64>, Vec<f64>>;
+/// Standard `smartcore` fitted PCA transform supported by this adapter.
+pub type DensePca = PCA<f64, DenseMatrix<f64>>;
+/// Standard `smartcore` fitted truncated-SVD transform supported by this adapter.
+pub type DenseSvd = SVD<f64, DenseMatrix<f64>>;
+
+fn ndarray_matrix(matrix: &DenseMatrix<f64>) -> Array2<f64> {
+    let (rows, columns) = matrix.shape();
+    Array2::from_shape_fn((rows, columns), |(row, column)| *matrix.get((row, column)))
+}
 
 fn column_weights(coefficients: &DenseMatrix<f64>, intercept: f64) -> LinearModelWeights {
     let (rows, columns) = coefficients.shape();
@@ -81,4 +92,32 @@ pub fn lasso_weights(model: &DenseLasso) -> LinearModelWeights {
 #[must_use]
 pub fn elastic_net_weights(model: &DenseElasticNet) -> LinearModelWeights {
     column_weights(model.coefficients(), *model.intercept())
+}
+
+/// Extracts the affine projection performed by fitted PCA.
+///
+/// # Errors
+///
+/// Returns an error if SmartCore rejects a zero-row probe or exposes an
+/// inconsistent projection.
+pub fn pca_transform(model: &DensePca) -> Result<AffineModel> {
+    let matrix = ndarray_matrix(model.components());
+    let zero = DenseMatrix::new(1, matrix.nrows(), vec![0.0; matrix.nrows()], false)
+        .map_err(|error| crate::Error::InvalidModel(error.to_string()))?;
+    let bias_matrix = model
+        .transform(&zero)
+        .map_err(|error| crate::Error::InvalidModel(error.to_string()))?;
+    let bias = Array1::from_iter((0..matrix.ncols()).map(|column| *bias_matrix.get((0, column))));
+    AffineModel::new(matrix, bias)
+}
+
+/// Extracts the matrix multiplication performed by fitted truncated SVD.
+///
+/// # Errors
+///
+/// Returns an error if the exposed component matrix is empty or non-finite.
+pub fn svd_transform(model: &DenseSvd) -> Result<AffineModel> {
+    let matrix = ndarray_matrix(model.components());
+    let bias = Array1::zeros(matrix.ncols());
+    AffineModel::new(matrix, bias)
 }

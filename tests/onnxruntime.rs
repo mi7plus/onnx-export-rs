@@ -4,11 +4,14 @@
 
 use ndarray::{array, Array2};
 use onnx_export_rs::canonical::{
-    flatten_tree, AggregationMode, ForestStructure, GradientBoostedEnsemble, PostTransform,
-    RecursiveNode, SvmClassifier, SvmKernel, SvmRegressor, TreeTask,
+    flatten_tree, AggregationMode, CentroidModel, ForestStructure, GaussianMixture,
+    GaussianNaiveBayes, GradientBoostedEnsemble, KnnClassifier, KnnRegressor, KnnWeight,
+    PostTransform, RecursiveNode, SvmClassifier, SvmKernel, SvmRegressor, TreeTask,
 };
 use onnx_export_rs::exporters::{
-    export_gradient_boosting, export_svm_classifier, export_svm_regressor, export_tree_ensemble,
+    export_gaussian_mixture, export_gaussian_naive_bayes, export_gradient_boosting,
+    export_knn_classifier, export_knn_regressor, export_nearest_centroid, export_svm_classifier,
+    export_svm_regressor, export_tree_ensemble,
 };
 use onnx_export_rs::to_bytes;
 use ort::session::Session;
@@ -108,5 +111,78 @@ fn onnx_runtime_executes_svm_classifier() -> Result<(), Box<dyn std::error::Erro
 
     assert_eq!(labels, [10, 20]);
     assert_eq!(scores.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn onnx_runtime_executes_nearest_centroid() -> Result<(), Box<dyn std::error::Error>> {
+    let model = export_nearest_centroid(&CentroidModel::new(array![[-2.0, 0.0], [2.0, 0.0]])?);
+    let bytes = to_bytes(&model)?;
+    let mut session = Session::builder()?.commit_from_memory(&bytes)?;
+    let input = Tensor::<f32>::from_array(([3, 2], vec![-3.0, 0.0, 3.0, 1.0, -1.0, 0.0]))?;
+    let outputs = session.run(ort::inputs![input])?;
+    let labels = outputs[0].try_extract_tensor::<i64>()?.1;
+    assert_eq!(labels, [0, 1, 0]);
+    Ok(())
+}
+
+#[test]
+fn onnx_runtime_executes_gaussian_naive_bayes() -> Result<(), Box<dyn std::error::Error>> {
+    let model = export_gaussian_naive_bayes(&GaussianNaiveBayes::new(
+        array![[-2.0, 0.0], [2.0, 0.0]],
+        array![[1.0, 1.0], [1.0, 1.0]],
+        array![0.5, 0.5],
+        vec![10, 20],
+    )?);
+    let bytes = to_bytes(&model)?;
+    let mut session = Session::builder()?.commit_from_memory(&bytes)?;
+    let input = Tensor::<f32>::from_array(([2, 2], vec![-3.0, 0.5, 3.0, -0.5]))?;
+    let outputs = session.run(ort::inputs![input])?;
+    assert_eq!(outputs[0].try_extract_tensor::<i64>()?.1, [10, 20]);
+    Ok(())
+}
+
+#[test]
+fn onnx_runtime_executes_knn() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = array![[-2.0], [-1.0], [1.0], [2.0]];
+    for weight in [KnnWeight::Uniform, KnnWeight::Distance] {
+        let regressor = export_knn_regressor(&KnnRegressor::new(
+            samples.clone(),
+            array![-2.0, -1.0, 1.0, 2.0],
+            2,
+            weight,
+        )?);
+        let output = run_f32_model(&to_bytes(&regressor)?, [2, 1], vec![-1.5, 1.5])?;
+        assert!((output[0] + 1.5).abs() < 1e-6, "{output:?}");
+        assert!((output[1] - 1.5).abs() < 1e-6, "{output:?}");
+
+        let classifier = export_knn_classifier(&KnnClassifier::new(
+            samples.clone(),
+            vec![0, 0, 1, 1],
+            vec![10, 20],
+            2,
+            weight,
+        )?);
+        let bytes = to_bytes(&classifier)?;
+        let mut session = Session::builder()?.commit_from_memory(&bytes)?;
+        let input = Tensor::<f32>::from_array(([2, 1], vec![-1.5, 1.5]))?;
+        let outputs = session.run(ort::inputs![input])?;
+        assert_eq!(outputs[0].try_extract_tensor::<i64>()?.1, [10, 20]);
+    }
+    Ok(())
+}
+
+#[test]
+fn onnx_runtime_executes_gaussian_mixture() -> Result<(), Box<dyn std::error::Error>> {
+    let model = export_gaussian_mixture(&GaussianMixture::new(
+        array![[-2.0, 0.0], [2.0, 0.0]],
+        ndarray::Array3::from_shape_vec((2, 2, 2), vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0])?,
+        array![0.0, 0.0],
+    )?);
+    let bytes = to_bytes(&model)?;
+    let mut session = Session::builder()?.commit_from_memory(&bytes)?;
+    let input = Tensor::<f32>::from_array(([2, 2], vec![-3.0, 0.0, 3.0, 0.0]))?;
+    let outputs = session.run(ort::inputs![input])?;
+    assert_eq!(outputs[0].try_extract_tensor::<i64>()?.1, [0, 1]);
     Ok(())
 }
