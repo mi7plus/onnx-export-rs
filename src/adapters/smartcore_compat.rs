@@ -1,0 +1,317 @@
+//! Version-pinned adapters for SmartCore models with private fitted state.
+//!
+//! These adapters use SmartCore's `serde` representation because SmartCore
+//! 0.5.x does not expose the required state through public getters. They are
+//! intentionally isolated behind `smartcore-compat`; serialization layout
+//! drift is reported as [`crate::Error::InvalidModel`].
+
+use ndarray::{Array1, Array2};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::canonical::{
+    flatten_tree, AggregationMode, ForestStructure, GradientBoostedEnsemble, PostTransform,
+    RecursiveNode, SvmClassifier, SvmKernel, SvmRegressor, TreeStructure, TreeTask,
+};
+use crate::{Error, Result};
+
+fn incompatible(message: impl Into<String>) -> Error {
+    Error::InvalidModel(format!(
+        "incompatible SmartCore 0.5 serialization: {}",
+        message.into()
+    ))
+}
+
+fn serialized<T: Serialize>(model: &T) -> Result<Value> {
+    serde_json::to_value(model).map_err(|error| incompatible(error.to_string()))
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+    value
+        .get(name)
+        .ok_or_else(|| incompatible(format!("missing `{name}`")))
+}
+
+fn some<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+    let value = field(value, name)?;
+    if value.is_null() {
+        Err(incompatible(format!("unfitted `{name}`")))
+    } else {
+        Ok(value)
+    }
+}
+
+fn number(value: &Value, name: &str) -> Result<f64> {
+    field(value, name)?
+        .as_f64()
+        .ok_or_else(|| incompatible(format!("invalid `{name}`")))
+}
+
+fn index(value: &Value, name: &str) -> Result<usize> {
+    field(value, name)?
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| incompatible(format!("invalid `{name}`")))
+}
+
+fn optional_index(value: &Value, name: &str) -> Result<Option<usize>> {
+    let value = field(value, name)?;
+    if value.is_null() {
+        Ok(None)
+    } else {
+        value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| incompatible(format!("invalid `{name}`")))
+    }
+}
+
+fn flat_nodes(nodes: &Value, class_count: Option<usize>) -> Result<TreeStructure> {
+    let nodes = nodes
+        .as_array()
+        .ok_or_else(|| incompatible("invalid `nodes`"))?;
+    let mut canonical = Vec::with_capacity(nodes.len());
+    for (id, node) in nodes.iter().enumerate() {
+        let left = optional_index(node, "true_child")?;
+        let right = optional_index(node, "false_child")?;
+        let leaf_values = if left.is_none() && right.is_none() {
+            if let Some(class_count) = class_count {
+                let output = index(node, "output")?;
+                if output >= class_count {
+                    return Err(incompatible("tree leaf class index is out of range"));
+                }
+                let mut scores = vec![0.0; class_count];
+                scores[output] = 1.0;
+                scores
+            } else {
+                vec![number(node, "output")?]
+            }
+        } else {
+            Vec::new()
+        };
+        canonical.push(crate::canonical::TreeNode {
+            id: i64::try_from(id).map_err(|_| incompatible("too many tree nodes"))?,
+            feature_id: i64::try_from(index(node, "split_feature")?)
+                .map_err(|_| incompatible("feature index is too large"))?,
+            threshold: field(node, "split_value")?.as_f64().unwrap_or(0.0) as f32,
+            true_child_id: i64::try_from(left.unwrap_or(0))
+                .map_err(|_| incompatible("child index is too large"))?,
+            false_child_id: i64::try_from(right.unwrap_or(0))
+                .map_err(|_| incompatible("child index is too large"))?,
+            branch_mode: crate::canonical::BranchMode::LessOrEqual,
+            leaf_values: leaf_values.into_iter().map(|value| value as f32).collect(),
+        });
+    }
+    Ok(TreeStructure { nodes: canonical })
+}
+
+/// Converts a fitted SmartCore decision-tree regressor.
+pub fn decision_tree_regressor<T: Serialize>(model: &T) -> Result<ForestStructure> {
+    let model = serialized(model)?;
+    let tree = some(&model, "tree_regressor")?;
+    Ok(ForestStructure {
+        trees: vec![flat_nodes(field(tree, "nodes")?, None)?],
+        aggregation: AggregationMode::Average,
+        n_targets: 1,
+    })
+}
+
+/// Converts a fitted SmartCore decision-tree classifier and its integer labels.
+pub fn decision_tree_classifier<T: Serialize>(model: &T) -> Result<(ForestStructure, Vec<i64>)> {
+    let model = serialized(model)?;
+    let labels = integer_labels(field(&model, "classes")?)?;
+    let tree = flat_nodes(field(&model, "nodes")?, Some(labels.len()))?;
+    Ok((
+        ForestStructure {
+            trees: vec![tree],
+            aggregation: AggregationMode::Average,
+            n_targets: labels.len(),
+        },
+        labels,
+    ))
+}
+
+/// Converts a fitted SmartCore random-forest regressor.
+pub fn random_forest_regressor<T: Serialize>(model: &T) -> Result<ForestStructure> {
+    let model = serialized(model)?;
+    let forest = some(&model, "forest_regressor")?;
+    let trees = some(forest, "trees")?
+        .as_array()
+        .ok_or_else(|| incompatible("invalid forest `trees`"))?
+        .iter()
+        .map(|tree| flat_nodes(field(tree, "nodes")?, None))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ForestStructure {
+        trees,
+        aggregation: AggregationMode::Average,
+        n_targets: 1,
+    })
+}
+
+/// Converts a fitted SmartCore random-forest classifier and its integer labels.
+pub fn random_forest_classifier<T: Serialize>(model: &T) -> Result<(ForestStructure, Vec<i64>)> {
+    let model = serialized(model)?;
+    let labels = integer_labels(some(&model, "classes")?)?;
+    let trees = some(&model, "trees")?
+        .as_array()
+        .ok_or_else(|| incompatible("invalid forest `trees`"))?
+        .iter()
+        .map(|tree| flat_nodes(field(tree, "nodes")?, Some(labels.len())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        ForestStructure {
+            trees,
+            aggregation: AggregationMode::Average,
+            n_targets: labels.len(),
+        },
+        labels,
+    ))
+}
+
+fn integer_labels(value: &Value) -> Result<Vec<i64>> {
+    value
+        .as_array()
+        .ok_or_else(|| incompatible("invalid class labels"))?
+        .iter()
+        .map(|label| {
+            label
+                .as_i64()
+                .ok_or_else(|| incompatible("class label is not an integer"))
+        })
+        .collect()
+}
+
+fn recursive_xgboost(node: &Value) -> Result<RecursiveNode> {
+    let left = field(node, "left")?;
+    let right = field(node, "right")?;
+    if left.is_null() && right.is_null() {
+        return Ok(RecursiveNode::Leaf(vec![number(node, "value")?]));
+    }
+    if left.is_null() || right.is_null() {
+        return Err(incompatible("XGBoost node has only one child"));
+    }
+    Ok(RecursiveNode::Branch {
+        feature: index(node, "split_feature_idx")?,
+        threshold: number(node, "threshold")?,
+        left: Box::new(recursive_xgboost(left)?),
+        right: Box::new(recursive_xgboost(right)?),
+    })
+}
+
+/// Converts a fitted SmartCore `XGRegressor`.
+pub fn xgboost_regressor<T: Serialize>(model: &T) -> Result<GradientBoostedEnsemble> {
+    let model = serialized(model)?;
+    let parameters = some(&model, "parameters")?;
+    let trees = some(&model, "regressors")?
+        .as_array()
+        .ok_or_else(|| incompatible("invalid XGBoost `regressors`"))?
+        .iter()
+        .map(|tree| flatten_tree(&recursive_xgboost(tree)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(GradientBoostedEnsemble {
+        trees,
+        base_values: vec![number(parameters, "base_score")?],
+        learning_rate: number(parameters, "learning_rate")?,
+        n_targets: 1,
+        task: TreeTask::Regression,
+        post_transform: PostTransform::None,
+    })
+}
+
+/// Converts a fitted SmartCore SVR. The kernel must match its fit parameters.
+pub fn svm_regressor<T: Serialize>(model: &T, kernel: SvmKernel) -> Result<SvmRegressor> {
+    let model = serialized(model)?;
+    let rows = numeric_matrix(some(&model, "instances")?)?;
+    let coefficients = numeric_vector(some(&model, "w")?)?;
+    let feature_count = rows.first().map_or(0, Vec::len);
+    let support_vectors = Array2::from_shape_vec(
+        (rows.len(), feature_count),
+        rows.into_iter().flatten().collect(),
+    )
+    .map_err(|error| incompatible(error.to_string()))?;
+    SvmRegressor::new(
+        support_vectors,
+        Array1::from(coefficients),
+        number(&model, "b")?,
+        kernel,
+        false,
+    )
+}
+
+/// Converts a fitted binary SmartCore SVC.
+///
+/// The kernel must match the parameters used during fitting. SmartCore stores
+/// signed dual coefficients but not support-vector class membership; for a
+/// binary SVC the coefficient sign supplies that membership. Multiclass SVC is
+/// intentionally rejected because its serialized wrapper does not retain a
+/// stable ONNX pairwise layout.
+pub fn svm_classifier<T: Serialize>(model: &T, kernel: SvmKernel) -> Result<SvmClassifier> {
+    let model = serialized(model)?;
+    let labels = integer_labels(some(&model, "classes")?)?;
+    if labels.len() != 2 {
+        return Err(incompatible("only binary SVC is supported"));
+    }
+    let rows = numeric_matrix(some(&model, "instances")?)?;
+    let weights = numeric_vector(some(&model, "w")?)?;
+    if rows.len() != weights.len() {
+        return Err(incompatible("SVC support-vector/weight mismatch"));
+    }
+    let mut grouped = Vec::with_capacity(rows.len());
+    let mut coefficients = Vec::with_capacity(rows.len());
+    let mut counts = Vec::with_capacity(2);
+    for class in [0, 1] {
+        let before = grouped.len();
+        for (row, &weight) in rows.iter().zip(&weights) {
+            if (class == 0 && weight <= 0.0) || (class == 1 && weight > 0.0) {
+                grouped.extend_from_slice(row);
+                // ONNX's binary voting direction is opposite SmartCore's
+                // positive-decision convention.
+                coefficients.push(-weight);
+            }
+        }
+        counts.push(grouped.len() / rows[0].len() - before / rows[0].len());
+    }
+    let support_vectors = Array2::from_shape_vec((rows.len(), rows[0].len()), grouped)
+        .map_err(|error| incompatible(error.to_string()))?;
+    let classifier = SvmClassifier {
+        support_vectors,
+        coefficients: Array1::from(coefficients),
+        rho: Array1::from(vec![number(&model, "b")?]),
+        vectors_per_class: counts,
+        class_labels: labels,
+        prob_a: Vec::new(),
+        prob_b: Vec::new(),
+        kernel,
+    };
+    classifier.validate()?;
+    Ok(classifier)
+}
+
+fn numeric_vector(value: &Value) -> Result<Vec<f64>> {
+    value
+        .as_array()
+        .ok_or_else(|| incompatible("invalid numeric vector"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| incompatible("invalid numeric value"))
+        })
+        .collect()
+}
+
+fn numeric_matrix(value: &Value) -> Result<Vec<Vec<f64>>> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| incompatible("invalid numeric matrix"))?;
+    let matrix = rows
+        .iter()
+        .map(numeric_vector)
+        .collect::<Result<Vec<_>>>()?;
+    let width = matrix.first().map_or(0, Vec::len);
+    if width == 0 || matrix.iter().any(|row| row.len() != width) {
+        return Err(incompatible("ragged or empty numeric matrix"));
+    }
+    Ok(matrix)
+}

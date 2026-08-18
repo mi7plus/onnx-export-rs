@@ -1,0 +1,49 @@
+[package]
+name = "onnx-export-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Export canonical Rust machine-learning models to ONNX"
+license = "MIT"
+repository = "https://github.com/mi7plus/onnx-export-rs"
+keywords = ["onnx", "machine-learning", "export"]
+categories = ["science"]
+
+[features]
+default = []
+validate = ["dep:tract-onnx"]
+onnxruntime = ["dep:ort"]
+smartcore = ["dep:smartcore"]
+smartcore-compat = ["smartcore", "smartcore/serde", "dep:serde", "dep:serde_json"]
+linfa = ["dep:linfa", "dep:linfa-linear", "dep:linfa-logistic", "dep:linfa-trees"]
+
+[dependencies]
+ndarray = "0.16"
+prost = "0.13"
+thiserror = "2"
+tract-onnx = { version = "0.23.4", optional = true }
+ort = { version = "=2.0.0-rc.13", optional = true }
+smartcore = { version = "=0.5.5", optional = true, default-features = false }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+linfa-linear = { version = "0.8.1", optional = true, default-features = false }
+linfa = { version = "0.8.1", optional = true, default-features = false }
+linfa-logistic = { version = "0.8.1", optional = true, default-features = false }
+linfa-trees = { version = "0.8.1", optional = true, default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[[example]]
+name = "smartcore_linear"
+required-features = ["smartcore", "validate"]
+
+[[example]]
+name = "linfa_tree"
+required-features = ["linfa"]
