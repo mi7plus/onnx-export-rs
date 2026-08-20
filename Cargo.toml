@@ -1,8 +1,8 @@
 [package]
 name = "onnx-export-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.75"
 description = "Export canonical Rust machine-learning models to ONNX"
 license = "MIT"
 repository = "https://github.com/mi7plus/onnx-export-rs"

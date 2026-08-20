@@ -4,9 +4,11 @@ Export inference-only Rust machine-learning model representations to ONNX.
 The crate separates canonical weights/tree structures from graph exporters,
 so an adapter for a training library does not need to implement ONNX itself.
 
-The minimum supported Rust version is **1.91**, determined by the optional
-Tract 0.23 validation dependency. Default export functionality itself avoids
-runtime-specific native dependencies.
+The default export path has a minimum supported Rust version of **1.75** and
+avoids runtime-specific native dependencies. Enabling the optional `validate`
+feature raises the requirement to **1.91**, determined by its Tract 0.23
+validation dependency; the `onnxruntime`, `smartcore`, and `linfa` features
+likewise pull heavier toolchains.
 
 > Status: the canonical API, exporters, Tract validation, and adapters for
 > `smartcore` linear/logistic/ridge/Lasso/Elastic Net and `linfa` linear/binary

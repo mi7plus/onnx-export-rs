@@ -36,6 +36,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Default export path floor (matches the package `rust-version`). The
+      # committed lockfile uses a v4 format newer cargo writes, so resolve fresh.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75"
+      - run: rm -f Cargo.lock && cargo check
+      # The optional `validate` feature raises the floor to Tract's requirement.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91"
