@@ -114,6 +114,47 @@ fn onnx_runtime_executes_svm_classifier() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+#[cfg(feature = "linfa-compat")]
+#[test]
+fn onnx_runtime_matches_linfa_nonlinear_svm_classifier() -> Result<(), Box<dyn std::error::Error>> {
+    use linfa::traits::Fit;
+    use onnx_export_rs::adapters::linfa_compat;
+
+    // Two Gaussian-ish blobs that a nonlinear SVC separates cleanly.
+    let records = array![
+        [-2.0, -1.8],
+        [-1.6, -2.1],
+        [-2.3, -1.4],
+        [1.9, 1.7],
+        [2.2, 1.5],
+        [1.5, 2.3],
+    ];
+    let targets = array![false, false, false, true, true, true];
+    let dataset = linfa::Dataset::new(records, targets);
+    let svm = linfa_svm::Svm::<f64, linfa::dataset::Pr>::params()
+        .gaussian_kernel(1.5)
+        .fit(&dataset)?;
+
+    // Emit label 20 for Linfa's positive (`true`) class and 10 for `false`.
+    let classifier = linfa_compat::svm_classifier(&svm, 20, 10)?;
+    let bytes = to_bytes(&export_svm_classifier(&classifier)?)?;
+    let mut session = Session::builder()?.commit_from_memory(&bytes)?;
+
+    let probes = array![[-2.0, -2.0], [2.0, 2.0], [-1.0, 0.5], [1.2, 0.8], [0.0, 0.0]];
+    let flat: Vec<f32> = probes.iter().map(|&value| value as f32).collect();
+    let input = Tensor::<f32>::from_array(([probes.nrows(), probes.ncols()], flat))?;
+    let outputs = session.run(ort::inputs![input])?;
+    let labels = outputs[0].try_extract_tensor::<i64>()?.1;
+
+    for (row, &onnx_label) in probes.outer_iter().zip(labels.iter()) {
+        // Linfa predicts its positive class when weighted_sum - rho >= 0.
+        let decision = svm.weighted_sum(&row.to_owned()) - svm.rho;
+        let expected = if decision >= 0.0 { 20 } else { 10 };
+        assert_eq!(onnx_label, expected, "row {row:?} decision {decision}");
+    }
+    Ok(())
+}
+
 #[test]
 fn onnx_runtime_executes_nearest_centroid() -> Result<(), Box<dyn std::error::Error>> {
     let model = export_nearest_centroid(&CentroidModel::new(array![[-2.0, 0.0], [2.0, 0.0]])?);

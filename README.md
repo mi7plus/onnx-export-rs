@@ -17,7 +17,10 @@ runtime-specific native dependencies.
 > errors, and SVM adapters require the fitting kernel to be supplied explicitly.
 > The same compatibility layer now covers Euclidean k-nearest neighbors,
 > k-means, Gaussian Naive Bayes, and Extra Trees. Public SmartCore adapters
-> cover PCA and truncated SVD transforms.
+> cover PCA and truncated SVD transforms. A parallel opt-in `linfa-compat`
+> feature reads Linfa 0.8.1's serialized state to cover its Tweedie GLM, PLS
+> regression, Gaussian and Multinomial Naive Bayes, and nonlinear-kernel SVM
+> regression and binary classification.
 
 ## Format compatibility
 
@@ -83,6 +86,16 @@ all four Naive Bayes variants, `dbscan`, and `standard_scaler` in
 `adapters::smartcore_compat`. The classifier tree/forest adapters return class
 labels alongside their canonical forest because tree classification exports
 produce zero-based class indices.
+
+Enable `linfa-compat` for `tweedie_regressor` (generalized linear models),
+`pls`, `gaussian_naive_bayes`, `multinomial_naive_bayes`, and nonlinear-kernel
+`svm_regressor`/binary `svm_classifier` in `adapters::linfa_compat`, pinned to
+Linfa 0.8.1. Unlike the SmartCore SVM adapters, these recover the kernel
+(Gaussian or polynomial) from the serialized state, so no kernel argument is
+required; linear-kernel SVMs store no support vectors, so use the public
+`adapters::linfa::linear_svm_score` for those. The binary `svm_classifier`
+takes the integer labels to emit for Linfa's positive (`true`) and negative
+(`false`) classes, which its boolean targets do not otherwise carry.
 
 ## Scope
 

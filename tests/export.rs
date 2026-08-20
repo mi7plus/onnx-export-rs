@@ -906,6 +906,88 @@ fn adapts_private_linfa_bayes_and_pls_state() {
 
 #[cfg(feature = "linfa-compat")]
 #[test]
+fn adapts_private_linfa_nonlinear_svm_regressor() {
+    use linfa::traits::{Fit, Predict};
+    use onnx_export_rs::adapters::linfa_compat;
+    use onnx_export_rs::canonical::SvmKernel;
+
+    let data = linfa::Dataset::new(
+        array![[-2.0], [-1.0], [0.0], [1.0], [2.0]],
+        array![-1.5, -0.8, 0.1, 0.9, 1.4],
+    );
+    let svm = linfa_svm::Svm::<f64, f64>::params()
+        .gaussian_kernel(0.5)
+        .c_svr(10.0, Some(0.1))
+        .fit(&data)
+        .unwrap();
+
+    let model = linfa_compat::svm_regressor(&svm).unwrap();
+    let SvmKernel::Rbf { gamma } = model.kernel else {
+        panic!("expected an RBF kernel, got {:?}", model.kernel);
+    };
+    // Linfa's Gaussian width eps = 0.5 maps to ONNX gamma = 1 / eps.
+    assert!((gamma - 2.0).abs() < 1e-12);
+    assert_eq!(model.support_vectors.nrows(), model.coefficients.len());
+
+    // The reconstructed ONNX-ML score must reproduce Linfa's own prediction.
+    for point in [-1.5_f64, -0.3, 0.7, 1.8] {
+        let query = array![point];
+        let expected = svm.predict(query.clone());
+        let reconstructed = model.rho
+            + model
+                .support_vectors
+                .outer_iter()
+                .zip(&model.coefficients)
+                .map(|(support, &coefficient)| {
+                    let squared_distance =
+                        (&support.to_owned() - &query).mapv(|value| value * value).sum();
+                    coefficient * (-gamma * squared_distance).exp()
+                })
+                .sum::<f64>();
+        assert!(
+            (reconstructed - expected).abs() < 1e-9,
+            "point {point}: {reconstructed} vs {expected}"
+        );
+    }
+
+    // The polynomial kernel (<x, y> + c)^d carries an implicit unit gamma.
+    let polynomial = linfa_svm::Svm::<f64, f64>::params()
+        .polynomial_kernel(1.0, 2.0)
+        .c_svr(10.0, Some(0.1))
+        .fit(&data)
+        .unwrap();
+    let polynomial_model = linfa_compat::svm_regressor(&polynomial).unwrap();
+    let SvmKernel::Polynomial {
+        gamma: poly_gamma,
+        coef0,
+        degree,
+    } = polynomial_model.kernel
+    else {
+        panic!("expected a polynomial kernel, got {:?}", polynomial_model.kernel);
+    };
+    assert_eq!((poly_gamma, coef0, degree), (1.0, 1.0, 2));
+    for point in [-1.2_f64, 0.4, 1.6] {
+        let query = array![point];
+        let expected = polynomial.predict(query.clone());
+        let reconstructed = polynomial_model.rho
+            + polynomial_model
+                .support_vectors
+                .outer_iter()
+                .zip(&polynomial_model.coefficients)
+                .map(|(support, &coefficient)| {
+                    let dot = (&support.to_owned() * &query).sum();
+                    coefficient * (poly_gamma * dot + coef0).powi(degree as i32)
+                })
+                .sum::<f64>();
+        assert!(
+            (reconstructed - expected).abs() < 1e-9,
+            "polynomial point {point}: {reconstructed} vs {expected}"
+        );
+    }
+}
+
+#[cfg(feature = "linfa-compat")]
+#[test]
 fn adapts_private_linfa_tweedie_glm_state() {
     use linfa::traits::Fit;
     use onnx_export_rs::adapters::linfa_compat;

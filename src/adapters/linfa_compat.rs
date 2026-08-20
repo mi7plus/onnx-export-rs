@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::canonical::{
     AffineModel, GaussianNaiveBayes, GeneralizedLinearModel, LinearScoreClassifier, LinkFunction,
+    SvmClassifier, SvmKernel, SvmRegressor,
 };
 use crate::{Error, Result};
 
@@ -165,6 +166,181 @@ pub fn tweedie_regressor<T: Serialize>(model: &T) -> Result<GeneralizedLinearMod
         other => return Err(invalid(format!("unknown link function {other:?}"))),
     };
     Ok(GeneralizedLinearModel::new(coefficients, intercept, link))
+}
+
+/// Maps a serialized Linfa `KernelMethod` onto the ONNX-ML kernel enum.
+///
+/// Linfa's Gaussian kernel is `exp(-||x - y||^2 / eps)`, so its ONNX RBF
+/// coefficient is `gamma = 1 / eps`. Its polynomial kernel is
+/// `(<x, y> + c)^d` with an implicit unit gamma. The unit `Linear` variant is
+/// rejected here because linear SVMs do not retain their support vectors; use
+/// [`crate::adapters::linfa::linear_svm_score`] instead.
+fn svm_kernel(kernel: &Value) -> Result<SvmKernel> {
+    if kernel.as_str() == Some("Linear") {
+        return Err(invalid(
+            "linear-kernel SVM stores no support vectors; use linear_svm_score",
+        ));
+    }
+    if let Some(eps) = kernel.get("Gaussian") {
+        let eps = eps.as_f64().ok_or_else(|| invalid("invalid Gaussian width"))?;
+        if eps <= 0.0 {
+            return Err(invalid("non-positive Gaussian kernel width"));
+        }
+        return Ok(SvmKernel::Rbf { gamma: 1.0 / eps });
+    }
+    if let Some(parameters) = kernel.get("Polynomial").and_then(Value::as_array) {
+        let coef0 = parameters
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or_else(|| invalid("invalid polynomial constant"))?;
+        let degree = parameters
+            .get(1)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| invalid("invalid polynomial degree"))?;
+        if !degree.is_finite() || degree < 0.0 || degree.fract() != 0.0 || degree > f64::from(u32::MAX)
+        {
+            return Err(invalid("non-integer polynomial degree"));
+        }
+        return Ok(SvmKernel::Polynomial {
+            gamma: 1.0,
+            coef0,
+            degree: degree as u32,
+        });
+    }
+    Err(invalid("unsupported SVM kernel"))
+}
+
+/// Returns the dual coefficients Linfa retains as support vectors.
+///
+/// Linfa keeps every training coefficient in `alpha` but stores only the rows
+/// whose magnitude exceeds `100 * epsilon` as support vectors, so the same
+/// threshold selects the coefficients that align with them.
+fn support_coefficients(alpha: &Value) -> Result<Vec<f64>> {
+    Ok(vector(alpha)?
+        .into_iter()
+        .filter(|coefficient| coefficient.abs() > 100.0 * f64::EPSILON)
+        .collect())
+}
+
+/// Converts a fitted nonlinear-kernel Linfa `Svm` regressor.
+///
+/// Linfa predicts `sum_i alpha_i * K(sv_i, x) - rho`, which matches the ONNX-ML
+/// `SVMRegressor` score `sum_i coeff_i * K(sv_i, x) + rho_onnx` with
+/// `coeff_i = alpha_i` and `rho_onnx = -rho`. Only the Gaussian and polynomial
+/// kernels are supported because linear SVMs do not serialize their support
+/// vectors; use [`crate::adapters::linfa::linear_svm_score`] for those.
+pub fn svm_regressor<T: Serialize>(model: &T) -> Result<SvmRegressor> {
+    let model = value(model)?;
+    let SvmSupport {
+        kernel,
+        rho,
+        coefficients,
+        rows,
+        columns,
+        data,
+    } = svm_support(&model)?;
+    let support_vectors =
+        Array2::from_shape_vec((rows, columns), data).map_err(|error| invalid(error.to_string()))?;
+    SvmRegressor::new(support_vectors, Array1::from(coefficients), -rho, kernel, false)
+}
+
+/// Parsed pieces shared by the nonlinear SVM regressor and classifier adapters.
+struct SvmSupport {
+    kernel: SvmKernel,
+    /// Linfa's `rho`; the ONNX-ML score offset is its negation.
+    rho: f64,
+    /// Signed dual coefficient for each support vector.
+    coefficients: Vec<f64>,
+    rows: usize,
+    columns: usize,
+    /// Row-major support-vector matrix data.
+    data: Vec<f64>,
+}
+
+/// Extracts the kernel, `rho`, signed coefficients, and support-vector matrix
+/// common to the nonlinear SVM regressor and classifier adapters.
+fn svm_support(model: &Value) -> Result<SvmSupport> {
+    let kernel = svm_kernel(field(model, "kernel_method")?)?;
+    let rho = field(model, "rho")?
+        .as_f64()
+        .ok_or_else(|| invalid("invalid rho"))?;
+    let coefficients = support_coefficients(field(model, "alpha")?)?;
+    let support = field(model, "sep_hyperplane")?
+        .get("WeightedCombination")
+        .ok_or_else(|| invalid("nonlinear SVM is missing its support vectors"))?;
+    let (rows, columns, data) = matrix(support)?;
+    if rows != coefficients.len() {
+        return Err(invalid("support-vector and coefficient counts disagree"));
+    }
+    Ok(SvmSupport {
+        kernel,
+        rho,
+        coefficients,
+        rows,
+        columns,
+        data,
+    })
+}
+
+/// Converts a fitted binary nonlinear-kernel Linfa `Svm` classifier.
+///
+/// Linfa stores signed dual coefficients — `+alpha` for the positive (`true`)
+/// class and `-alpha` for the negative (`false`) class — and predicts the
+/// positive class when `sum_i alpha_i * K(sv_i, x) - rho >= 0`. This maps onto
+/// ONNX-ML's `SVMClassifier`, whose binary decision
+/// `sum_i coeff_i * K(sv_i, x) + rho_onnx` selects the first class label when
+/// positive, with `coeff_i = alpha_i` and `rho_onnx = -rho`. Support vectors
+/// are grouped by class as ONNX-ML expects, positive coefficients first.
+///
+/// `positive_label` is emitted for Linfa's `true` class and `negative_label`
+/// for its `false` class. Only the Gaussian and polynomial kernels are
+/// supported, because linear-kernel models store no support vectors; use
+/// [`crate::adapters::linfa::linear_svm_score`] for those.
+pub fn svm_classifier<T: Serialize>(
+    model: &T,
+    positive_label: i64,
+    negative_label: i64,
+) -> Result<SvmClassifier> {
+    if positive_label == negative_label {
+        return Err(invalid("SVM classifier needs two distinct labels"));
+    }
+    let model = value(model)?;
+    let SvmSupport {
+        kernel,
+        rho,
+        coefficients,
+        rows,
+        columns,
+        data,
+    } = svm_support(&model)?;
+    // ONNX-ML lays out support vectors class by class. Linfa's positive class
+    // owns the positive coefficients, so it is emitted first.
+    let mut ordered_vectors = Vec::with_capacity(data.len());
+    let mut ordered_coefficients = Vec::with_capacity(coefficients.len());
+    let mut counts = [0usize; 2];
+    for (class, positive) in [true, false].into_iter().enumerate() {
+        for (row, &coefficient) in coefficients.iter().enumerate() {
+            if (coefficient > 0.0) == positive {
+                ordered_vectors.extend_from_slice(&data[row * columns..(row + 1) * columns]);
+                ordered_coefficients.push(coefficient);
+                counts[class] += 1;
+            }
+        }
+    }
+    let support_vectors = Array2::from_shape_vec((rows, columns), ordered_vectors)
+        .map_err(|error| invalid(error.to_string()))?;
+    let classifier = SvmClassifier {
+        support_vectors,
+        coefficients: Array1::from(ordered_coefficients),
+        rho: Array1::from(vec![-rho]),
+        vectors_per_class: counts.to_vec(),
+        class_labels: vec![positive_label, negative_label],
+        prob_a: Vec::new(),
+        prob_b: Vec::new(),
+        kernel,
+    };
+    classifier.validate()?;
+    Ok(classifier)
 }
 
 /// Converts a fitted Linfa PLS prediction model into one affine graph.
